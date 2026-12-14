@@ -71,7 +71,7 @@ flowchart LR
 3. **非对称深度片内 DAG 广播**：3 级 LIF 中 `ARITH#0` 同时扇出至 `ARITH#1` 与 `ARITH#2`，硬件内部流控可直接吸收 1 级流水延迟差，无需额外插入 `RECBUF`。
 4. **软复位保留配置**：`ATON_DISABLE_CLR` 宏基于默认值 `CTRL_DT` 写入，会清除 `STRENG` 的 `DIR`/`SIZE0` 位；快触发须先快照 `CTRL & ~(EN | CLR)` 再叠加 `CLR` / `EN`。
 
-更多底层细节见 [docs/architecture.md](docs/architecture.md)，递归 SNN 动态路由实测见 [docs/recurrent-snn-report.md](docs/recurrent-snn-report.md)。
+更多底层细节见 [docs/architecture_zh.md](docs/architecture_zh.md)，递归 SNN 动态路由实测见 [docs/recurrent-snn-report_zh.md](docs/recurrent-snn-report_zh.md)。
 
 ---
 

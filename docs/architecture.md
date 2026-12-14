@@ -1,5 +1,7 @@
 # Bare-Metal Neural-ART Streaming Architecture Notes
 
+[中文版](architecture_zh.md)
+
 Engineering notes distilled from silicon bring-up on **STM32N657 (NUCLEO-N657X0-Q)** using `ll_aton` directly without compiler-generated epoch tables.
 
 ## 1. Platform Prerequisites (Power, RAMCFG, RIFSC)

@@ -1,38 +1,36 @@
-# STM32N657 递归 SNN 深度优化：NPU 零重配快触发与 MVE 向量化状态更新
+# STM32N657 Recurrent SNN Optimization: Zero-Reconfig Fast Trigger & Helium MVE
 
-在同款 4,096 神经元递归 SNN 与完全相同的 600 MHz M55 / 300 MHz NPU 时钟配置下，通过两项底层优化将 128 步混合负载的平均单步耗时从 **197.76 µs** 压缩至 **48.83 µs（提速 4.05×，减少 75.3% 延迟）**：
+[中文版](recurrent-snn-report_zh.md)
 
-1. **Neural-ART 零重配快触发（`npu_fast`）**：利用硬件 `CTRL` 寄存器中 `CLR`（清流水线状态）与 `CONFCLR`（清配置）分离的特性，单步 NPU 突触耗时从 **46.0 µs** 降至 **24.9 µs（-45.8%）**，其中触发开销从 14.18 µs 降至 **0.32 µs（44×）**。
-2. **Helium MVE 全向量化状态更新（`advance_mve`）**：基于 `int8_t` 不溢出区间与 4 个 Q 寄存器滑窗原位更新，状态更新耗时在低发放率下从 **159.70 µs** 降至 **18.42 µs（8.67×）**。
+On the same 4,096-neuron recurrent SNN running at **600 MHz Cortex-M55 / 300 MHz Neural-ART NPU**, two low-level optimizations cut the 128-step mixed-load latency from **197.76 µs/step** down to **48.83 µs/step (4.05× speedup, -75.3% latency)**:
 
-所有路径在 9 档发放率（648 步、2,654,208 字节突触电流）逐字节一致，128 步混合序列全部 6 种策略的最终状态签名均为 `0xe590295f`。
+1. **Zero-Reconfiguration Fast Trigger (`npu_fast`)**: Leveraging the hardware separation between `CLR` (pipeline state clear) and `CONFCLR` (configuration clear) in `CTRL` registers cuts NPU synapse latency from **46.0 µs** to **24.9 µs (-45.8%)**, shrinking trigger overhead from `14.18 µs` to **0.32 µs (44×)**.
+2. **Full Helium MVE State Update (`advance_mve`)**: Exploiting overflow-free `int8_t` arithmetic and a 4-Q-register sliding window for in-place spike/membrane updates reduces state-update latency from **159.70 µs** to **18.42 µs (8.67×)** at low firing rates.
 
-## 1. 解剖标准 NPU 调用的 46 µs 去向
+All paths match bit-for-bit across 9 firing-rate levels (648 steps, 2,654,208 synaptic bytes), and all 6 policies produce the identical 128-step final state signature `0xe590295f`.
 
-测试环境：NUCLEO-N657X0-Q，I-cache 与 D-cache 开启，内部 SRAM，ST Edge AI Core 4.1，STM32CubeN6 1.4.1，Arm GNU 16.2，[loop_fast.c](../src/recurrent_snn/loop_fast.c) 单独 `-O3`。
+## 1. Per-Phase Breakdown of Standard vs Fast NPU Invocation
 
-模板默认时钟为：
-- `IC1`（Cortex-M55）：1200 / 2 = **600 MHz**
-- `IC2`（AXI 总线）：1200 / 3 = **400 MHz**
-- `IC6`（Neural-ART NPU）：1200 / 4 = **300 MHz**
-- `IC11`（AXISRAM3~6）：1200 / 3 = **400 MHz**
+Test setup: `NUCLEO-N657X0-Q`, I-cache and D-cache enabled, internal SRAM only, ST Edge AI Core 4.1, STM32CubeN6 1.4.1, Arm GNU 16.2, [loop_fast.c](../src/recurrent_snn/loop_fast.c) compiled with `-O3`.
 
-对单 `pure_hw` 计算块（Epoch 2，1×1 Conv 64×64）分阶段计时（64 步均值，DWT 周期换算微秒）：
+Default template clocks: `IC1` (Cortex-M55) = **600 MHz**, `IC2` (AXI) = **400 MHz**, `IC6` (NPU) = **300 MHz**, `IC11` (AXISRAM3–6) = **400 MHz**.
 
-| 阶段 | 标准 `LL_ATON` (µs) | 零重配 `npu_fast` (µs) | 变化 |
+Single `pure_hw` epoch (1×1 Conv, 64×64) stage breakdown (64-step average via DWT):
+
+| Phase | Standard `LL_ATON` (µs) | Zero-Reconfig `npu_fast` (µs) | Delta |
 |---|---:|---:|---|
-| `CleanDCache`（输入 4 KiB） | 1.97 | 1.76 | 基本一致 |
-| 单元/路由配置与启动（`Start_EpochBlock` vs 11 次 `EN=1`） | **14.18** | **0.32** | **-97.7%（44×）** |
-| 硬件执行等待（STRENG 9 `RUNNING` 轮询） | 17.74 | 18.07 | 纯 NPU 计算（300 MHz 下 4,096 周期 + 总线） |
-| 结束清理（`End_EpochBlock` 含 `CONFCLR` vs 软 `CLR`） | **4.01** | **1.31** | **-67.3%（3.1×）** |
-| `InvalidateDCache`（输出 4 KiB） | 1.74 | 1.97 | 基本一致 |
-| **拆解合计** | **39.63** | **23.43** | **-40.9%** |
+| `CleanDCache` (4 KiB input) | 1.97 | 1.76 | ~same |
+| Unit/switch setup & launch (`Start_EpochBlock` vs 11 × `EN=1`) | **14.18** | **0.32** | **-97.7% (44×)** |
+| Pure hardware wait (`STRENG 9` `RUNNING` poll) | 17.74 | 18.07 | 4,096 cycles @ 300 MHz + bus |
+| Teardown (`End_EpochBlock` w/ `CONFCLR` vs soft `CLR`) | **4.01** | **1.31** | **-67.3% (3.1×)** |
+| `InvalidateDCache` (4 KiB output) | 1.74 | 1.97 | ~same |
+| **Sum** | **39.63** | **23.43** | **-40.9%** |
 
-## 2. 实板对照数据
+## 2. Silicon Benchmarks
 
-### 对照一：9 档发放率扫描（64 步均值，µs）
+### Firing-Rate Sweep (9 Levels, 64-Step Average, µs)
 
-| 发放率 | M55 稀疏 µs | `npu_std` µs | `npu_fast` µs | 标量更新 µs | MVE 更新 µs | 更新提速 |
+| Firing Rate | M55 Sparse µs | `npu_std` µs | `npu_fast` µs | Scalar Update µs | MVE Update µs | Update Speedup |
 |---:|---:|---:|---:|---:|---:|---:|
 | 0.00% | 2.16 | 44.05 | 24.92 | 159.70 | 18.42 | 8.67× |
 | 0.39% | 4.29 | 45.72 | 24.97 | 160.44 | 18.86 | 8.51× |
@@ -44,15 +42,15 @@
 | 39.85% | 125.35 | 46.01 | 24.83 | 184.84 | 46.49 | 3.98× |
 | 76.32% | 233.63 | 46.07 | 24.89 | 207.96 | 74.29 | 2.80× |
 
-`npu_fast` 将 M55 与 NPU 的突触延迟交叉点从 **~470 脉冲（11.47%）** 左移至 **280 脉冲（6.84%）**。
+`npu_fast` shifts the M55-vs-NPU crossover point from **~470 spikes (11.47%)** down to **280 spikes (6.84%)**.
 
-### 对照二：128 步混合负载重放（seed 658）
+### 128-Step Mixed-Load Replay (Seed 658)
 
-| 策略 | M55 步数 | NPU 步数 | 总周期 | 平均 µs/步 | 相对基线混合 | 最终签名 |
+| Policy | M55 Steps | NPU Steps | Total Cycles | Avg µs/step | vs Baseline Hybrid | Signature |
 |---|---:|---:|---:|---:|---:|---|
-| 基线 固定 M55 + 标量 | 128 | 0 | 17,437,197 | 227.05 | +14.8% | `0xe590295f` |
-| 基线 固定 `npu_std` + 标量 | 0 | 128 | 16,612,102 | 216.30 | +9.4% | `0xe590295f` |
-| 基线 混合（阈值 470）+ 标量 | 65 | 63 | 15,188,010 | 197.76 | 1.00× | `0xe590295f` |
-| 优化 固定 M55 + MVE | 128 | 0 | 7,044,776 | 91.73 | 2.16× | `0xe590295f` |
-| 优化 固定 `npu_fast` + MVE | 0 | 128 | 4,247,047 | 55.30 | 3.58× | `0xe590295f` |
-| **优化 混合（阈值 280）+ MVE** | **49** | **79** | **3,750,381** | **48.83** | **4.05×** | **`0xe590295f`** |
+| Baseline: Fixed M55 + Scalar | 128 | 0 | 17,437,197 | 227.05 | +14.8% | `0xe590295f` |
+| Baseline: Fixed `npu_std` + Scalar | 0 | 128 | 16,612,102 | 216.30 | +9.4% | `0xe590295f` |
+| Baseline: Hybrid (thresh 470) + Scalar | 65 | 63 | 15,188,010 | 197.76 | 1.00× | `0xe590295f` |
+| Opt: Fixed M55 + MVE | 128 | 0 | 7,044,776 | 91.73 | 2.16× | `0xe590295f` |
+| Opt: Fixed `npu_fast` + MVE | 0 | 128 | 4,247,047 | 55.30 | 3.58× | `0xe590295f` |
+| **Opt: Hybrid (thresh 280) + MVE** | **49** | **79** | **3,750,381** | **48.83** | **4.05×** | **`0xe590295f`** |
