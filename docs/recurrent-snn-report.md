@@ -26,6 +26,8 @@ Single `pure_hw` epoch (1×1 Conv, 64×64) stage breakdown (64-step average via 
 | `InvalidateDCache` (4 KiB output) | 1.74 | 1.97 | ~same |
 | **Sum** | **39.63** | **23.43** | **-40.9%** |
 
+> Note: The table above isolates stages inside Epoch 2; full-step `npu_std` (~46.0 µs) and `npu_fast` (~24.9 µs) measurements also include outer runtime dispatch and loop wrapper overhead.
+
 ## 2. Silicon Benchmarks
 
 ### Firing-Rate Sweep (9 Levels, 64-Step Average, µs)
@@ -54,3 +56,10 @@ Single `pure_hw` epoch (1×1 Conv, 64×64) stage breakdown (64-step average via 
 | Opt: Fixed M55 + MVE | 128 | 0 | 7,044,776 | 91.73 | 2.16× | `0xe590295f` |
 | Opt: Fixed `npu_fast` + MVE | 0 | 128 | 4,247,047 | 55.30 | 3.58× | `0xe590295f` |
 | **Opt: Hybrid (thresh 280) + MVE** | **49** | **79** | **3,750,381** | **48.83** | **4.05×** | **`0xe590295f`** |
+
+## 3. Subsequent Evolution: Full-Hardware Fusion and Autonomous Microcode
+
+The study above retained compiler-generated `network.c` convolution calls while delegating sparse updates and LIF dynamics to Cortex-M55 (48.83 µs/step at 300 MHz NPU). Removing compiler-generated code altogether, cascading `CONV_ACC_V2` in bare metal, and scaling clocks to VOS1 (800 / 600 MHz) advances the same 4,096-neuron recurrent SNN to full on-chip execution:
+
+- **Single-epoch `4×CONVACC → 3×ARITH` fusion** ([src/conv_fused/conv_fused.c](../src/conv_fused/conv_fused.c)): Zero intermediate synaptic-current SRAM writeback, averaging **10.47 µs/step** across a 16-step ping-pong closed loop.
+- **Hand-crafted `EPOCHCTRL` autonomous microcode** ([src/ec_autonomous/ec_autonomous.c](../src/ec_autonomous/ec_autonomous.c)): A single 16.7 ns CPU launch triggers all 16 steps autonomously at **9.95 µs/step**, freeing Cortex-M55 for concurrent Helium MVE execution with **99.91%** temporal overlap.

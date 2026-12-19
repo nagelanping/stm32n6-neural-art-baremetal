@@ -1,47 +1,102 @@
-# Neural-ART 裸机流式编程架构笔记
+# STM32N657 Neural-ART 裸机架构指南
 
 [English](architecture.md)
 
-基于 **STM32N657（NUCLEO-N657X0-Q）** 脱离编译器生成代码、直接通过 `ll_aton` 驱动 Neural-ART 硬件单元的实板工程要点。
+本文汇总在 **STM32N657（`NUCLEO-N657X0-Q`）** 上脱离编译器生成代码、直接通过 `ll_aton` 与寄存器接口驱动 Neural-ART NPU 时所验证的硬件执行模型、内存布局与底层控制规律。具体寄存器位域赋值可查阅 `src/` 目录下各实验源码，本文聚焦于体系结构机制与实板验证结论。
 
-## 1. 平台前置条件（电源、RAMCFG、RIFSC）
+---
 
-在任意 Neural-ART 单元访问 `AXISRAM3..6` 之前，必须完成三步平台初始化：
+## 1. 平台初始化前提
 
-1. 使能 `RAMCFG` 时钟并清除目标 SRAM 关断位（`RAMCFG_SRAM4_AXI->CR &= ~RAMCFG_CR_SRAMSD`），同时在 `RCC->MEMENR` 中使能对应内存时钟。
-2. 使能 NPU 时钟并执行一次复位脉冲（`__HAL_RCC_NPU_FORCE_RESET()` / `RELEASE_RESET()`）。
-3. 通过 RIFSC 为 NPU 总线主设备与外设从接口配置安全 + 特权属性（`HAL_RIF_RIMC_ConfigMasterAttributes` 配合 `RIF_MASTER_INDEX_NPU`，`HAL_RIF_RISC_SetSlaveSecureAttributes` 配合 `RIF_RISC_PERIPH_INDEX_NPU`）。
+在任意 Neural-ART 单元访问 `AXISRAM3–6` 之前，必须按顺序完成三项平台级配置：
 
-遗漏任一步通常表现为 DMA 静默挂起或输出缓冲区全零。
+1. **SRAM 上电与时钟使能**：STM32N6 的高区 AXI SRAM（`AXISRAM3–6`）复位后默认处于关断状态，须先清除 `RAMCFG` 中对应内存块的关断位并打开 `RCC` 内存时钟，随后 CPU 与 NPU 才可正常读写。
+2. **NPU 时钟与复位脉冲**：使能 NPU 外设时钟后执行一次完整的强制复位与释放，确保内部状态机与流路由矩阵处于确定的空闲状态。
+3. **RIFSC 安全与特权属性**：Neural-ART 作为独立的 AXI 总线主设备发起访存，必须通过 RIFSC 赋予其安全与特权主设备属性，并同步配置外设从接口的安全属性。若遗漏此步，流引擎通常表现为静默挂起或输出缓冲区全零，而不会触发总线异常。
 
-## 2. 1D `STRENG` 极简配置（`raw = 1`）
+---
 
-对于长度为 `N` 的连续 1D `int8_t` 张量，`LL_Streng_TensorInitTypeDef` 无需构造 4D 形状或通道步长：
+## 2. 流式执行模型与 `ARITH_ACC_V2`
 
-- `dir = 0`（内存 → 流矩阵）或 `1`（流矩阵 → 内存）
-- `raw = 1`，`frame_tot_cnt = 1`
-- `offset_start = 0`，`offset_end = N`，`offset_limit = N + 64`
-- `nbits_in = 8`，`nbits_out = 8`，`align_right = 0`，`nbits_unsigned = 0`
+Neural-ART 属于数据流驱动架构而非指令驱动的向量处理器。十个流引擎（`STRENG0–9`，分属两个存储端口）负责从 SRAM 搬运张量，经由 27 端口路由矩阵（`STRSWITCH`）送入各计算单元，再将结果写回 SRAM。
 
-使能顺序应始终遵循**从下游到上游**（输出 `STRENG` → 下游 `ARITH` → 上游 `ARITH` → 输入 `STRENG`），完成后轮询输出 `STRENG` 的 `RUNNING` 位（`ATON_STRENG_CTRL_RUNNING_LSB`）。
+- **使能顺序与完成判定**：启动计算图时应始终遵循从下游到上游的顺序——先使能输出流引擎，再依次使能下游计算单元、上游计算单元，最后使能输入流引擎；完成状态通过轮询所有活跃输出流引擎的运行标志判定。
+- **1D 连续流模式**：针对连续的一维 `int8_t` 逐元素计算，流引擎支持原始 1D 传输模式，无需构造四维张量步长即可保持完整总线带宽。
+- **未暴露的算术原语**：常规 TFLite 与 ONNX 编译前端未开放部分原生 `ARITH_ACC_V2` 算子。通过底层接口直接配置，可启用全部五种有符号 INT8 硬件比较（`EQ`、`LT`、`LE`、`GT`、`GE`），其在数据流中直接输出 `0x01`（真）与 `0x00`（假），与二值脉冲张量天然对齐。
+- **逻辑非与按位取反切换**：厂商提供的初始化函数会对 `ARITH_NOT_X` 强制置位 `LOGICALOP` 控制位，使其表现为逻辑非（`!x`）。初始化完成后手动清零该控制位，即可将同一硬件单元切换为真正的按位取反（`~x`）。
+- **非对称路径广播与流控**：在三级 LIF 计算图中，上游 `ARITH0` 的输出同时扇出至深度相差一级的 `ARITH1` 与 `ARITH2`（且 `ARITH1` 的输出亦流入 `ARITH2`）。硬件内部流控反压机制可直接吸收该一级流水深度差，无需插入 `RECBUF`。
 
-## 3. `ARITH` 原语与 `LOGICALOP` 语义
+---
 
-- **定点 `AFFINE`**：`A_scalar` 与 `B_scalar` 为有符号 16 位整数（`[-32768, 32767]`）。若要无溢出地计算 `0.75 * V + 1.0 * I_syn`，可取 `shift_o = 14`、`A_scalar = 12288`、`B_scalar = 16384`、`saturation_o = 1`、`rounding_o = 0`，等价于 `sat_i8((3*V + 4*I_syn) >> 2)`。
-- **硬件比较（`EQ`、`LT`、`LE`、`GT`、`GE`）**：配置 `inbytes_x = 0`、`outbytes_x = 1`、`inbytes_y = 0`、`outbytes_y = 1`、`outbytes_o = 1`、`dualinput = 1`，输出为 `0x01`（真）/ `0x00`（假）。
-- **逻辑非与按位取反（`ARITH_NOT_X`）**：`LL_Arithacc_Init()` 会显式置位 `ATON_ARITH_CTRL.LOGICALOP = 1`，使 `ARITH_NOT_X` 表现为逻辑非 `!x`；初始化后调用 `ATON_ARITH_CTRL_SET_LOGICALOP(..., 0)` 清零该位，同一硬件单元即切换为按位取反 `~x`。
+## 3. `CONV_ACC_V2` 级联、张量打包与原位改权
 
-## 4. 零重配快触发
+全部四个卷积加速器（`CONVACC0–3`）可直接编排为通用 INT8 矩阵乘法器：
 
-标准 `LL_ATON_DisableUnits_Init()` 会触发 `CONFCLR`，清空全部配置寄存器导致下次调用被迫完整重配。对于张量地址固定的重复调用场景：
+$$Y_{m,n} = \operatorname{sat}_{i8}\left(\left(\sum_{k=0}^{K-1} X_{m,k} W_{n,k}\right) \gg s\right)$$
 
-1. 一次性完成 `ARITH`、`STRENG` 与 `STRSWITCH` 配置。
-2. 读取各单元 `CTRL` 寄存器并掩去 `~(EN_MASK | CLR_MASK)` 后缓存。
-3. 每步执行：按从下游到上游写入 `snap | EN_MASK` → `__DSB()` → 轮询输出 `STRENG` `RUNNING` 位 → 写入 `snap | CLR_MASK` 并等待 `CLR` 自清零。
+### 3.1 沿输入通道维的 24-bit 部分和级联
 
-**不可在快触发路径中调用 `ATON_DISABLE_CLR` 宏**：该宏基于复位默认值 `CTRL_DT` 写入，会覆盖 `STRENG` 的 `DIR` 与 `SIZE0` 配置位。
+实现 64 通道内积时，四个卷积单元并非按输出通道并行分工，而是沿输入通道维 $K$ 每 16 通道切分为四段。四个输入流引擎分别向 `CONVACC0` 至 `CONVACC3` 输送激活分片，另由一个共享流引擎将打包权重广播至全部四个单元。前三级（`CONVACC0–2`）输出未舍入的 24-bit 原始部分和，经 `STRSWITCH` 直接馈入下一级累加端口；末级（`CONVACC3`）在片内完成算术右移与 INT8 饱和输出，省去中间部分和落盘与独立的算术重定量化阶段。
 
-## 5. 消除 Cache 维护开销与 VOS1 规格内提频
+### 3.2 物理打包公式
 
-- **MPU Non-Cacheable 区域**：通过 ARMv8.1-M 的 `HAL_MPU_ConfigMemoryAttributes` / `HAL_MPU_ConfigRegion` 将 `AXISRAM4` 共享区（`0x34270000`–`0x3427FFFF`，64 KB）设为 `INNER_OUTER(MPU_NOT_CACHEABLE)`，彻底省去每步 `SCB_CleanDCache_by_Addr` 与 `SCB_InvalidateDCache_by_Addr`，300 MHz 下 2 级融合耗时由 `22.48 µs` 降至 `15.17 µs`。
-- **VOS1（0.8 V）安全提频**：CubeMX 默认模板将 `IC6`（NPU）分频至 `300 MHz`、`IC11`（AXISRAM3–6）分频至 `400 MHz`。在 VOS1 额定上限内（CPU ≤ 600 MHz，AXI ≤ 400 MHz，NPU ≤ 800 MHz，AXISRAM3–6 ≤ 600 MHz），配置 `PLL2 = 800 MHz` → `IC6 = PLL2 / 1 = 800 MHz` 且 `IC11 = PLL1 / 2 = 600 MHz`，可将 2 级融合压缩至 **6.05 µs**，3 级完整 LIF 压缩至 **8.83 µs**。
+取通道分块宽度 16（$K_b = \lceil K/16 \rceil$，$N_b = \lceil N/16 \rceil$），展平空间行索引 $m \in [0, M)$：
+
+- **权重流物理布局**（`[Nb][Kb][16 out][16 in]`）：
+  $$P_W(n, k) = 256\left(\lfloor n/16 \rfloor K_b + \lfloor k/16 \rfloor\right) + 16(n \bmod 16) + (k \bmod 16)$$
+- **激活与输出 M16 平面布局**（`[ceil(C/16)][M][16]`）：
+  $$P_A(m, c) = 16\left(\lfloor c/16 \rfloor M + m\right) + (c \bmod 16)$$
+
+非 16 对齐尺寸（如 `24×37×29`）在打包时对尾部通道补零、解包时忽略填充通道即可。将 $P_W(n,k)$ 应用于参考权重并与编译器生成的 `AXISRAM5` 权重镜像比对，4,096 字节完全一致。
+
+### 3.3 O(1) 原位动态改权
+
+硬件在执行期间直接从可寻址 SRAM（`AXISRAM5`）读取权重流。掌握解析映射 $P_W(n,k)$ 后，Cortex-M55 可在两次推理之间以 O(1) 复杂度直接修改指定突触对应的单个字节，无需重新打包整个矩阵，也无需重新配置 NPU，下一次快触发即刻生效。
+
+---
+
+## 4. 单 Epoch `CONV → ARITH` 片内全硬件融合
+
+由于四路级联卷积的末级（`CONVACC3`）能够直接按 M16 顺序输出定量化后的 INT8 流，其输出可经 `STRSWITCH` 无缝接入三级 LIF 算术管线（`ARITH0 → ARITH1 / ARITH2`）。只需将膜电位（`V_prev`）、逐神经元阈值（`V_th`）与双输出缓冲（`S_next`、`V_next`）统一按相同的 M16 平面布局存放，即可在 7 个计算单元、9 个流引擎组成的单一 Epoch 内完成完整 4,096 神经元递归 SNN 时间步。
+
+多步闭环推进时，通过双槽乒乓缓冲交替读写状态，每步仅需更新 7 个状态流引擎的基地址寄存器，权重与阈值地址保持不变，中间突触电流全程不写入 SRAM。
+
+---
+
+## 5. 零重配快触发机制
+
+标准 `ll_aton` 清理接口会触发配置清除（`CONFCLR`），清空所有单元的配置寄存器，导致每次调用均须重新执行耗时约 13–14 µs 的软件初始化。硬件层面实际上将“清除流水线运行状态（`CLR`）”与“清除静态配置（`CONFCLR`）”分离。
+
+针对计算图结构固定的重复调用场景：
+
+1. 在首次运行前完成全部单元与路由配置，随后读取各活跃单元的 `CTRL` 寄存器，掩去 `EN` 与 `CLR` 位后保存为快照。
+2. 每次执行时，按从下游到上游的顺序写入“快照 + `EN`”，轮询输出流引擎完成，再写入“快照 + `CLR`”复位流水线状态即可保留全部静态配置。
+
+在此路径中不可调用基于复位默认值（`CTRL_DT`）的常规清理宏，否则会覆盖流引擎的方向与传输长度配置位。
+
+---
+
+## 6. 硬件自主微码（`EPOCHCTRL`）
+
+在需要连续推进多个时间步的场景下，即使单步触发开销已压至亚微秒级，CPU 仍须频繁介入轮询与切址。Neural-ART 内置的 Epoch Controller（`EPOCHCTRL`）可直接从 SRAM 读取 32 位微码指令流，由片内硬件状态机自主完成寄存器写入与轮询调度。
+
+### 6.1 微码构成与实板纠正的两处细节
+
+实现 16 步乒乓自主推进仅需三种指令：`Write`（更新状态流引擎基地址及写入单元 `EN`/`CLR` 快照）、`Poll`（等待输出流引擎运行标志清零）与 `Stop`（终止执行）。通过手写微码生成器、ST `ecasm` 往返反汇编与实板验证，明确了两项容易引起误解的硬件行为：
+
+1. **寄存器页编号索引**：微码指令中的 6 位单元编号对应相对于 NPU 基地址的 4 KiB 寄存器页索引（`STRENG0–9` 对应 5–14，`CONVACC0–3` 对应 15–18，`ARITH0–2` 对应 23–25，`EPOCHCTRL0` 对应 30），而非 C 头文件中的软件枚举编号。
+2. **`Poll` 定时字段的实际作用**：`Poll` 指令携带的 32 位定时参数直接决定轮询等待节奏，而非单纯的最大超时上限。将其设为过大数值会显著拉长总执行时间；采用 ST 参考值 `100` 可保持最短步间切换延迟。
+
+### 6.2 CPU 释放与自主执行
+
+完成一次初始拓扑配置并将 8 字节对齐的微码镜像写入非缓存 SRAM 后，Cortex-M55 仅需写一次启动寄存器（10 个 CPU 周期，16.7 ns）即可完全脱手，直至全部 16 步执行完毕。
+
+---
+
+## 7. 内存分区与 VOS1 时钟配置
+
+两项系统级配置对延迟压缩与并发隔离起到决定性作用：
+
+- **MPU 非缓存共享内存**：利用 ARMv8.1-M MPU 将 NPU 工作区（`AXISRAM3–5`）配置为 `Normal Non-Cacheable`，彻底省去每步软件 D-cache 清理与失效操作。
+- **物理 Bank 隔离实现无争用并发**：将 CPU 代码、栈与并发 Helium MVE 数据保留在可缓存的 `AXISRAM2`，将 NPU 张量与微码放置在 `AXISRAM3–5`。实测 16 步自主递归 SNN 与 155,648 MAC 的 Helium MVE 任务同时运行时，时间重叠率达到 99.91%（相对两项独立耗时最大值仅增加 0.08%）。
+- **VOS1 规格内提频**：CubeMX 默认工程将 NPU 分频为 300 MHz、`AXISRAM3–6` 分频为 400 MHz。在 VOS1（0.8 V）数据手册额定上限内（CPU ≤ 600 MHz，AXI ≤ 400 MHz，NPU ≤ 800 MHz，`AXISRAM3–6` ≤ 600 MHz），将 NPU 调至 800 MHz、`AXISRAM3–6` 调至 600 MHz，可在不改变供电档位的前提下将硬件计算耗时缩减一半以上。
